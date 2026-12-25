@@ -1,0 +1,644 @@
+From 7a27368ebf13ba5fed6894dcfda61f1e657c5774 Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sat, 26 Dec 2026 02:32:43 +0800
+Subject: [PATCH] cuda: add RDNA4 routed MXFP4 exact INT8-WMMA kernel (TODO
+ #496 step 3)
+
+---
+ ggml/src/ggml-cuda/mmq-moe-kq-f16.cu |  87 ++++--
+ tests/CMakeLists.txt                 |   2 +
+ tests/test-backend-ops/gemm.cpp      |   6 +
+ tests/test-moe-kq-i8-mxfp4.cpp       | 393 +++++++++++++++++++++++++++
+ 4 files changed, 467 insertions(+), 21 deletions(-)
+ create mode 100644 tests/test-moe-kq-i8-mxfp4.cpp
+
+diff --git a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+index 7c8ecce76..fdc3c2f16 100644
+--- a/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
++++ b/ggml/src/ggml-cuda/mmq-moe-kq-f16.cu
+@@ -106,6 +106,16 @@ static bool ggml_cuda_moe_kq_i8_iq_enabled() {
+     return on;
+ }
+ 
++// Exact-integer Q8_1 x MXFP4 INT8-WMMA path on RDNA4 (standalone MUL_MAT_ID only, default ON).
++// `GGML_CUDA_MOE_KQ_I8_MXFP4=0` restores stock routed MMQ for MXFP4.
++static bool ggml_cuda_moe_kq_i8_mxfp4_enabled() {
++    static const bool on = [] {
++        const char * e = getenv("GGML_CUDA_MOE_KQ_I8_MXFP4");
++        return e == nullptr || atoi(e) != 0;
++    }();
++    return on;
++}
++
+ static bool mkqi_use_for_type(const ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_IQ2_S:
+@@ -115,6 +125,8 @@ static bool mkqi_use_for_type(const ggml_type type) {
+         case GGML_TYPE_IQ4_NL:
+         case GGML_TYPE_Q2_0:
+             return !ggml_cuda_moe_kq_f16_iq_enabled() && ggml_cuda_moe_kq_i8_iq_enabled();
++        case GGML_TYPE_MXFP4:
++            return ggml_cuda_moe_kq_i8_mxfp4_enabled();
+         default:
+             return false;
+     }
+@@ -133,6 +145,8 @@ bool ggml_cuda_moe_kq_f16_type_ok(const ggml_type type) {
+         case GGML_TYPE_IQ4_NL:
+         case GGML_TYPE_Q2_0:
+             return ggml_cuda_moe_kq_f16_iq_enabled() || ggml_cuda_moe_kq_i8_iq_enabled();
++        case GGML_TYPE_MXFP4:
++            return ggml_cuda_moe_kq_i8_mxfp4_enabled();
+         default:
+             return false;
+     }
+@@ -1028,6 +1042,16 @@ static __device__ __forceinline__ void mkqf_iq128_load_blk(
+             __builtin_memcpy(&dst.d_raw[ib], __builtin_assume_aligned(b, 2), 2);
+             __builtin_memcpy(&dst.q[2*ib],   __builtin_assume_aligned(b + 2 + 8*h, 2), 8);
+         }
++    } else if constexpr (QT == 9) {
++        // MXFP4: 4 blocks of 17 B (1-byte aligned); each lane loads e (1B) + qs[8*h..8*h+7] (8B) per block
++#pragma unroll
++        for (int ib = 0; ib < 4; ++ib) {
++            const char * b = xrow + int64_t(4*kb128 + ib) * int(sizeof(block_mxfp4));
++            uint8_t e = 0;
++            __builtin_memcpy(&e, b, 1);
++            dst.d_raw[ib] = e;
++            __builtin_memcpy(&dst.q[2*ib], b + 1 + 8*h, 8);
++        }
+     } else {
+         // Q2_0: 2 blocks of 18 B; each lane loads d (2B) + 16B qs then selects its h 16-bit half per 4B lane via perm.
+         const uint32_t psel = h ? 0x07060302u : 0x05040100u;
+@@ -2542,7 +2566,7 @@ static void mkqf_moe_launch_iq128(const mkqf_args & a, const bool use_j64, cudaS
+ }
+ 
+ static bool mkqf_type_uses_128(const ggml_type type) {
+-    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q2_0;
++    return type == GGML_TYPE_IQ4_NL || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_MXFP4;
+ }
+ 
+ static bool mkqf_type_is_iq256(const ggml_type type) {
+@@ -2672,6 +2696,8 @@ template <int QT>
+ static __device__ __forceinline__ float mkqi_iq128_scale_f32(const mkqf_iq128_blk & blk, const int ib) {
+     if constexpr (QT == 7) {
+         return (float) __builtin_bit_cast(_Float16, blk.d_raw[ib]);
++    } else if constexpr (QT == 9) {
++        return ggml_cuda_e8m0_to_fp32((uint8_t) blk.d_raw[ib]) * 0.5f;
+     } else {
+         return (float) __builtin_bit_cast(_Float16, blk.d_raw[ib >> 1]);
+     }
+@@ -2681,7 +2707,7 @@ template <int QT>
+ static __device__ __forceinline__ mkqi_v2i mkqi_iq128_dequant_i8(
+         const mkqf_iq128_blk & blk, const int ib, const int k2,
+         const uint32_t t0, const uint32_t t1, const uint32_t t2, const uint32_t t3) {
+-    if constexpr (QT == 7) {
++    if constexpr (QT == 7 || QT == 9) {
+         return mkqi_v2i{
+             mkqi_iq4nl_i4(blk.q[2*ib + 0], k2 != 0, t0, t1, t2, t3),
+             mkqi_iq4nl_i4(blk.q[2*ib + 1], k2 != 0, t0, t1, t2, t3)
+@@ -3284,7 +3310,8 @@ static __global__ void mkqi_iq128_kernel(
+     constexpr int KS    = 128 + 16;
+     constexpr int NTHR  = NW*32;
+     constexpr int NY_LP = (J * 8) / NTHR; // 1 (J=32) or 2 (J=64)
+-    constexpr int BS    = QT == 7 ? int(sizeof(block_iq4_nl)) : int(sizeof(block_q2_0));
++    constexpr int BS    = QT == 7 ? int(sizeof(block_iq4_nl)) :
++                          QT == 9 ? int(sizeof(block_mxfp4)) : int(sizeof(block_q2_0));
+ 
+     __shared__ int ids_sh[J];
+     __shared__ __attribute__((aligned(16))) int8_t ytile[J][KS];
+@@ -3302,11 +3329,11 @@ static __global__ void mkqi_iq128_kernel(
+     const int r0_d = d_act ? (tid >> 2) : 0;
+     const int ib_d = tid & 3;
+ 
+-    const uint32_t * kv = (const uint32_t *) kvalues_iq4nl;
+-    const uint32_t t0 = (QT == 7) ? kv[0] : 0u;
+-    const uint32_t t1 = (QT == 7) ? kv[1] : 0u;
+-    const uint32_t t2 = (QT == 7) ? kv[2] : 0u;
+-    const uint32_t t3 = (QT == 7) ? kv[3] : 0u;
++    const uint32_t * kv = (QT == 9) ? (const uint32_t *) kvalues_mxfp4 : (const uint32_t *) kvalues_iq4nl;
++    const uint32_t t0 = (QT == 7 || QT == 9) ? kv[0] : 0u;
++    const uint32_t t1 = (QT == 7 || QT == 9) ? kv[1] : 0u;
++    const uint32_t t2 = (QT == 7 || QT == 9) ? kv[2] : 0u;
++    const uint32_t t3 = (QT == 7 || QT == 9) ? kv[3] : 0u;
+ 
+     const int K   = nkb*128;
+     const int n32 = nkb*4;
+@@ -3672,17 +3699,21 @@ template <int QT>
+ static void mkqi_launch_iq128(const mkqi_args & a, const bool use_j64, cudaStream_t stream) {
+     const dim3 block(32, 8, 1);
+     if (a.x_up != nullptr) {
+-        const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
+-        if (use_j64) {
+-            mkqi_iq128_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+-                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
++        if constexpr (QT == 9) {
++            GGML_ABORT("MXFP4 fused GLU is not supported in mkqi_launch_iq128");
+         } else {
+-            mkqi_iq128_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
+-                a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
+-                a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
++            const dim3 grid((a.nrows_x + 63) / 64, a.descriptor_blocks, 1);
++            if (use_j64) {
++                mkqi_iq128_glu_kernel<QT, 64><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                    a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                    a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
++            } else {
++                mkqi_iq128_glu_kernel<QT, 32><<<grid, block, 0, stream>>>(a.x, a.x_up, a.ids_dst, a.expert_bounds,
++                    a.descriptors, a.max_descriptors, a.dst, a.nrows_x, a.stride_row_x, a.stride_channel_x,
++                    a.stride_col_dst, a.nkb, a.yq, a.yd, a.ydiv, a.l1, a.l1_up);
++            }
++            return;
+         }
+-        return;
+     }
+     const dim3 grid((a.nrows_x + 127) / 128, a.descriptor_blocks, 1);
+     if (use_j64) {
+@@ -3704,6 +3735,7 @@ static void mkqi_dispatch_launch(const ggml_type type, const mkqi_args & a, cons
+         case GGML_TYPE_IQ4_XS:  mkqi_launch_iq256<6>(a, use_j64, stream); break;
+         case GGML_TYPE_IQ4_NL:  mkqi_launch_iq128<7>(a, use_j64, stream); break;
+         case GGML_TYPE_Q2_0:    mkqi_launch_iq128<8>(a, use_j64, stream); break;
++        case GGML_TYPE_MXFP4:   mkqi_launch_iq128<9>(a, use_j64, stream); break;
+         default: GGML_ABORT("unsupported type in mkqi_dispatch_launch");
+     }
+ }
+@@ -4683,7 +4715,11 @@ static __global__ void mkqf_flat_to_f16(const float * __restrict__ src, const in
+ 
+ static size_t mkqf_walign(const ggml_type t) {
+     // Q4_K (144 B) and Q5_K (176 B) loaders dereference 16-byte `const int4 *`;
+-    // Q6_K and all IQ/Q2_0 loaders use `__builtin_assume_aligned(b, 2)`.
++    // Q6_K and all IQ/Q2_0 loaders use `__builtin_assume_aligned(b, 2)`;
++    // MXFP4 blocks are 17 B (odd) and use byte-safe unaligned loads.
++    if (t == GGML_TYPE_MXFP4) {
++        return 1u;
++    }
+     return (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K) ? 16u : 2u;
+ }
+ 
+@@ -4692,7 +4728,16 @@ static bool mkqf_weight_aligned(const ggml_tensor * w) {
+     if (w->data != nullptr && ((uintptr_t) w->data & (wa - 1u)) != 0u) {
+         return false;
+     }
+-    return (w->nb[1] & (wa - 1u)) == 0u && (w->nb[2] & (wa - 1u)) == 0u;
++    if ((w->nb[1] & (wa - 1u)) != 0u || (w->nb[2] & (wa - 1u)) != 0u) {
++        return false;
++    }
++    if (w->type == GGML_TYPE_MXFP4) {
++        const size_t ts = ggml_type_size(w->type);
++        if (w->nb[1] % ts != 0 || w->nb[2] % ts != 0) {
++            return false;
++        }
++    }
++    return true;
+ }
+ 
+ static bool mkqf_glu_shape_ok(const ggml_tensor * const * src0s, const ggml_tensor * src1, const int64_t n_expert_used,
+@@ -4713,7 +4758,7 @@ static bool mkqf_glu_shape_ok(const ggml_tensor * const * src0s, const ggml_tens
+     const ggml_tensor * wg = src0s[0];
+     const ggml_tensor * wu = src0s[1];
+     const int64_t k_align = mkqf_type_uses_128(wg->type) ? 128 : 256;
+-    if (!ggml_cuda_moe_kq_f16_type_ok(wg->type) || ne10 % k_align != 0 ||
++    if (!ggml_cuda_moe_kq_f16_type_ok(wg->type) || wg->type == GGML_TYPE_MXFP4 || ne10 % k_align != 0 ||
+             wg->type != wu->type || wg->ne[0] != ne10 || wg->ne[3] != 1 ||
+             !ggml_are_same_shape(wg, wu) || !ggml_are_same_stride(wg, wu) ||
+             !mkqf_weight_aligned(wg) || !mkqf_weight_aligned(wu)) {
+@@ -4909,7 +4954,7 @@ bool ggml_cuda_moe_kq_f16_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml
+         const ggml_tensor * src1, const int64_t n_expert_used, const int32_t * ids_dst, const int32_t * expert_bounds, const bool eligible,
+         cudaStream_t stream, ggml_tensor * glu_dst) {
+     if (ggml_cuda_moe_kq_f16_mode() != 1 && !ggml_cuda_moe_kq_f16_iq_enabled() && !ggml_cuda_moe_kq_i8_iq_enabled() &&
+-            !ggml_cuda_moe_kq_i8_k_enabled()) {
++            !ggml_cuda_moe_kq_i8_k_enabled() && !ggml_cuda_moe_kq_i8_mxfp4_enabled()) {
+         return false;
+     }
+     const bool took = eligible && mkqf_mul_mat_id(ctx, src0s, dsts, n, src1, n_expert_used, ids_dst, expert_bounds, stream, glu_dst);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 833647fb5..6a5e4d224 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -197,6 +197,8 @@ llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
+ # MTP draft device h ping-pong / exact greedy argmax helpers + graph-cache LRU policy
+ # (PR #623): CPU-only, no model/GPU needed.
+ llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
++# RDNA4 routed MXFP4 exact INT8-WMMA host oracle: CPU-only, no model/GPU needed.
++llama_build_and_test(test-moe-kq-i8-mxfp4.cpp LABEL "main behavior")
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+diff --git a/tests/test-backend-ops/gemm.cpp b/tests/test-backend-ops/gemm.cpp
+index 057523e23..66dee40bc 100644
+--- a/tests/test-backend-ops/gemm.cpp
++++ b/tests/test-backend-ops/gemm.cpp
+@@ -2038,6 +2038,12 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
+             test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 10, false, 128, 512, 512, 0, false, skip));
+         }
+     }
++    // RDNA4 routed exact INT8-WMMA MXFP4 (J=32 at tokens=32/64, J=64 at tokens=128) with odd M (1-byte block alignment)
++    for (int tokens : {32, 64, 128}) {
++        for (bool skip : {false, true}) {
++            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP4, GGML_TYPE_F32, 8, 2, false, 131, tokens, 256, 0, false, skip));
++        }
++    }
+     // Routed-expert eligibility needs >= 8 experts (`mmq_rdna3_5_id_n_experts_ok`), and the only cases the IQ
+     // super-block layouts used to have carry 4 mats, which every routed kernel declines -- so IQ2_S and IQ3_XXS had
+     // no op oracle at all until r505 added these (the GGML_CUDA_MOE_KQ_F16_IQ arm serves both).
+diff --git a/tests/test-moe-kq-i8-mxfp4.cpp b/tests/test-moe-kq-i8-mxfp4.cpp
+new file mode 100644
+index 000000000..be2413731
+--- /dev/null
++++ b/tests/test-moe-kq-i8-mxfp4.cpp
+@@ -0,0 +1,393 @@
++// Deterministic CPU-only host oracle UT for RDNA4 routed MXFP4 exact INT8-WMMA
++// (mkqi_iq128_kernel<9, J> in ggml/src/ggml-cuda/mmq-moe-kq-f16.cu).
++// Verifies bit-for-bit nibble LUT unpack, 1-byte unaligned block_mxfp4 loads at
++// odd M and odd block indices, special E8M0 exponents, exact D4 Q8_1 dot-product
++// equivalence, and alignment predicates without a GPU.
++
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++constexpr int QK_MXFP4 = 32;
++constexpr int BLOCK_MXFP4_BYTES = 1 + QK_MXFP4 / 2; // 17 bytes (odd)
++
++// Canonical doubled-E2M1 table from ggml/src/ggml-common.h (kvalues_fp4 / kvalues_mxfp4).
++static const int8_t KVALUES_MXFP4[16] = {
++    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
++};
++
++static uint32_t float_to_bits(float v) {
++    uint32_t bits = 0;
++    std::memcpy(&bits, &v, sizeof(bits));
++    return bits;
++}
++
++static float bits_to_float(uint32_t bits) {
++    float v = 0.0f;
++    std::memcpy(&v, &bits, sizeof(v));
++    return v;
++}
++
++// Canonical ggml_e8m0_to_fp32_half from ggml/src/ggml-impl.h.
++static float ref_e8m0_to_fp32_half(uint8_t x) {
++    uint32_t bits = 0;
++    if (x < 2) {
++        bits = 0x00200000u << x;
++    } else {
++        bits = static_cast<uint32_t>(x - 1u) << 23;
++    }
++    return bits_to_float(bits);
++}
++
++// Device ggml_cuda_e8m0_to_fp32(x) * 0.5f from ggml/src/ggml-cuda/common-float.cuh.
++static float dev_e8m0_to_fp32_half(uint8_t x) {
++    uint32_t bits = (x == 0) ? 0x00400000u : (static_cast<uint32_t>(x) << 23);
++    return bits_to_float(bits) * 0.5f;
++}
++
++// Host simulation of __builtin_amdgcn_perm(hi, lo, sel).
++static uint32_t sim_v_perm_b32(uint32_t hi, uint32_t lo, uint32_t sel) {
++    uint32_t out = 0;
++    for (int i = 0; i < 4; ++i) {
++        const uint32_t s = (sel >> (8 * i)) & 0xFFu;
++        uint8_t b = 0;
++        if (s < 4u) {
++            b = static_cast<uint8_t>((lo >> (8 * s)) & 0xFFu);
++        } else if (s < 8u) {
++            b = static_cast<uint8_t>((hi >> (8 * (s - 4u))) & 0xFFu);
++        }
++        out |= static_cast<uint32_t>(b) << (8 * i);
++    }
++    return out;
++}
++
++// Host simulation of mkqi_iq4nl_i4(q4, hi_nib, t0, t1, t2, t3) with kvalues_mxfp4.
++static uint32_t sim_mkqi_mxfp4_i4(
++        uint32_t q4, bool hi_nib, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
++    const uint32_t q    = hi_nib ? (q4 >> 4) : q4;
++    const uint32_t q7   = q & 0x07070707u;
++    const uint32_t v_lo = sim_v_perm_b32(t1, t0, q7);
++    const uint32_t v_hi = sim_v_perm_b32(t3, t2, q7);
++    const uint32_t mask = 0x03020100u | ((q & 0x08080808u) >> 1);
++    return sim_v_perm_b32(v_hi, v_lo, mask);
++}
++
++// Canonical dequantize_row_mxfp4 from ggml/src/ggml-quants.c (byte-safe).
++static void ref_dequantize_row_mxfp4(const uint8_t * raw, float * y, int k) {
++    const int nb = k / QK_MXFP4;
++    for (int i = 0; i < nb; ++i) {
++        const uint8_t * blk = raw + static_cast<size_t>(i) * BLOCK_MXFP4_BYTES;
++        const float d = ref_e8m0_to_fp32_half(blk[0]);
++        for (int j = 0; j < QK_MXFP4 / 2; ++j) {
++            const uint8_t q = blk[1 + j];
++            const int8_t x0 = KVALUES_MXFP4[q & 0x0Fu];
++            const int8_t x1 = KVALUES_MXFP4[q >> 4];
++            y[i * QK_MXFP4 + j]                = static_cast<float>(x0) * d;
++            y[i * QK_MXFP4 + j + QK_MXFP4 / 2] = static_cast<float>(x1) * d;
++        }
++    }
++}
++
++struct sim_iq128_blk {
++    uint16_t d_raw[4];
++    uint32_t q[8];
++};
++
++// Host simulation of mkqf_iq128_load_blk<9> (byte-safe unaligned loads).
++static void sim_load_blk_mxfp4(const uint8_t * xrow, int kb128, int h, sim_iq128_blk & dst) {
++    for (int ib = 0; ib < 4; ++ib) {
++        const uint8_t * b = xrow + static_cast<size_t>(4 * kb128 + ib) * BLOCK_MXFP4_BYTES;
++        uint8_t e = 0;
++        std::memcpy(&e, b, 1);
++        dst.d_raw[ib] = e;
++        std::memcpy(&dst.q[2 * ib], b + 1 + 8 * h, 8);
++    }
++}
++
++// Exact D4 Q8_1 quantizer matching mkqi_quantize_q8_1_flat_kernel.
++static void quantize_q8_1_d4(
++        const float * src, int k, std::vector<int8_t> & yq, std::vector<float> & yd) {
++    const int n32 = k / 32;
++    yq.resize(static_cast<size_t>(k));
++    yd.resize(static_cast<size_t>(n32));
++    for (int ib = 0; ib < n32; ++ib) {
++        float amax = 0.0f;
++        for (int j = 0; j < 32; ++j) {
++            const float a = std::fabs(src[ib * 32 + j]);
++            if (a > amax) {
++                amax = a;
++            }
++        }
++        const float d_inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
++        const float d     = amax > 0.0f ? (1.0f / d_inv)  : 0.0f;
++        yd[static_cast<size_t>(ib)] = d;
++        for (int j = 0; j < 32; ++j) {
++            yq[static_cast<size_t>(ib * 32 + j)] = static_cast<int8_t>(std::round(src[ib * 32 + j] * d_inv));
++        }
++    }
++}
++
++// Host simulation of mkqf_weight_aligned for MXFP4 (1-byte base alignment, % 17 stride checks).
++static bool sim_mxfp4_weight_aligned(uintptr_t data_addr, size_t nb1, size_t nb2) {
++    const size_t wa = 1u;
++    if (data_addr != 0u && (data_addr & (wa - 1u)) != 0u) {
++        return false;
++    }
++    if ((nb1 & (wa - 1u)) != 0u || (nb2 & (wa - 1u)) != 0u) {
++        return false;
++    }
++    const size_t ts = BLOCK_MXFP4_BYTES;
++    if (nb1 % ts != 0u || nb2 % ts != 0u) {
++        return false;
++    }
++    return true;
++}
++
++static bool test_all_nibbles(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, bool falsify) {
++    for (uint32_t base = 0; base < 16u; base += 4u) {
++        uint32_t q_lo = 0;
++        uint32_t q_hi = 0;
++        for (uint32_t lane = 0; lane < 4u; ++lane) {
++            const uint32_t nib = (base + lane) & 0xFu;
++            const uint32_t other = (15u - nib) & 0xFu;
++            q_lo |= (nib | (other << 4)) << (8u * lane);
++            q_hi |= (other | (nib << 4)) << (8u * lane);
++        }
++        uint32_t r_lo = sim_mkqi_mxfp4_i4(q_lo, false, t0, t1, t2, t3);
++        const uint32_t r_hi = sim_mkqi_mxfp4_i4(q_hi, true, t0, t1, t2, t3);
++        if (falsify && base == 0u) {
++            r_lo ^= 0x000000FFu;
++        }
++        for (uint32_t lane = 0; lane < 4u; ++lane) {
++            const int8_t expected = KVALUES_MXFP4[(base + lane) & 0xFu];
++            const int8_t got_lo = static_cast<int8_t>((r_lo >> (8u * lane)) & 0xFFu);
++            const int8_t got_hi = static_cast<int8_t>((r_hi >> (8u * lane)) & 0xFFu);
++            if (got_lo != expected || got_hi != expected) {
++                std::fprintf(stderr, "FAIL nibble %u: expected %d got lo=%d hi=%d\n",
++                    base + lane, static_cast<int>(expected), static_cast<int>(got_lo), static_cast<int>(got_hi));
++                return false;
++            }
++        }
++    }
++    return true;
++}
++
++static bool test_e8m0_exponents() {
++    const uint8_t special[] = {0u, 1u, 2u, 127u, 128u, 254u};
++    for (size_t i = 0; i < sizeof(special) / sizeof(special[0]); ++i) {
++        const uint8_t e = special[i];
++        const float r = ref_e8m0_to_fp32_half(e);
++        const float d = dev_e8m0_to_fp32_half(e);
++        if (float_to_bits(r) != float_to_bits(d)) {
++            std::fprintf(stderr, "FAIL e8m0=%u: ref=0x%08x dev=0x%08x\n",
++                static_cast<unsigned>(e), float_to_bits(r), float_to_bits(d));
++            return false;
++        }
++    }
++    for (unsigned e = 0; e <= 254u; ++e) {
++        const float r = ref_e8m0_to_fp32_half(static_cast<uint8_t>(e));
++        const float d = dev_e8m0_to_fp32_half(static_cast<uint8_t>(e));
++        if (float_to_bits(r) != float_to_bits(d)) {
++            std::fprintf(stderr, "FAIL e8m0 sweep %u: ref=0x%08x dev=0x%08x\n",
++                e, float_to_bits(r), float_to_bits(d));
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool test_unaligned_unpack_and_dot(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
++    const int K = 256; // 2 * 128 = 8 block_mxfp4 per row
++    const int nkb = K / 128;
++    const int M = 5; // odd M
++    const int n_experts = 3;
++    const size_t row_bytes = static_cast<size_t>(K / QK_MXFP4) * BLOCK_MXFP4_BYTES; // 136 B
++    const size_t exp_bytes = static_cast<size_t>(M) * row_bytes;                   // 680 B
++
++    // Deterministic activations including a zero 32-element block and mixed signs.
++    std::vector<float> act(static_cast<size_t>(K), 0.0f);
++    for (int i = 0; i < K; ++i) {
++        if (i >= 64 && i < 96) {
++            act[static_cast<size_t>(i)] = 0.0f;
++        } else {
++            const float sign = ((i * 7 + 3) & 1) ? -1.0f : 1.0f;
++            act[static_cast<size_t>(i)] = sign * (0.125f * static_cast<float>((i % 29) + 1));
++        }
++    }
++    std::vector<int8_t> yq;
++    std::vector<float> yd;
++    quantize_q8_1_d4(act.data(), K, yq, yd);
++
++    const uint8_t exp_pool[] = {0u, 1u, 2u, 125u, 127u, 128u, 130u, 254u};
++    constexpr size_t exp_pool_n = sizeof(exp_pool) / sizeof(exp_pool[0]);
++
++    // Test every 1-byte base offset (0, 1, 2, 3) to prove zero alignment assumptions.
++    for (size_t base_off = 0; base_off < 4u; ++base_off) {
++        std::vector<uint8_t> buf(base_off + static_cast<size_t>(n_experts) * exp_bytes + 8u, 0xA5u);
++        uint8_t * base = buf.data() + base_off;
++
++        // Fill all experts, rows, and blocks with deterministic nibbles and special exponents.
++        uint32_t seed = 0x13579BDFu ^ static_cast<uint32_t>(base_off * 97u);
++        for (int z = 0; z < n_experts; ++z) {
++            for (int r = 0; r < M; ++r) {
++                uint8_t * row_ptr = base + static_cast<size_t>(z) * exp_bytes + static_cast<size_t>(r) * row_bytes;
++                for (int ib = 0; ib < K / QK_MXFP4; ++ib) {
++                    uint8_t * blk = row_ptr + static_cast<size_t>(ib) * BLOCK_MXFP4_BYTES;
++                    blk[0] = exp_pool[(static_cast<size_t>(z * M + r + ib)) % exp_pool_n];
++                    for (int j = 0; j < 16; ++j) {
++                        seed = seed * 1664525u + 1013904223u;
++                        blk[1 + j] = static_cast<uint8_t>((seed >> 16) & 0xFFu);
++                    }
++                }
++            }
++        }
++
++        for (int z = 0; z < n_experts; ++z) {
++            for (int r = 0; r < M; ++r) {
++                const uint8_t * row_ptr = base + static_cast<size_t>(z) * exp_bytes + static_cast<size_t>(r) * row_bytes;
++
++                // 1. Canonical dequantize_row_mxfp4 check against lane-wise kernel unpack.
++                std::vector<float> ref_w(static_cast<size_t>(K), 0.0f);
++                ref_dequantize_row_mxfp4(row_ptr, ref_w.data(), K);
++
++                float ref_dot = 0.0f;
++                float dev_dot = 0.0f;
++
++                for (int kb = 0; kb < nkb; ++kb) {
++                    sim_iq128_blk blk_h0 = {};
++                    sim_iq128_blk blk_h1 = {};
++                    sim_load_blk_mxfp4(row_ptr, kb, 0, blk_h0);
++                    sim_load_blk_mxfp4(row_ptr, kb, 1, blk_h1);
++
++                    for (int ib = 0; ib < 4; ++ib) {
++                        const int blk_idx = 4 * kb + ib;
++                        const float ws_h0 = dev_e8m0_to_fp32_half(static_cast<uint8_t>(blk_h0.d_raw[ib]));
++                        const float ws_h1 = dev_e8m0_to_fp32_half(static_cast<uint8_t>(blk_h1.d_raw[ib]));
++                        if (float_to_bits(ws_h0) != float_to_bits(ws_h1)) {
++                            std::fprintf(stderr, "FAIL scale mismatch between h0 and h1\n");
++                            return false;
++                        }
++
++                        // Unpack A0 (elements 0..15) and A1 (elements 16..31) via simulated v_perm_b32.
++                        int8_t w32[32];
++                        for (int k2 = 0; k2 < 2; ++k2) {
++                            const bool hi = (k2 != 0);
++                            const uint32_t a_h0_0 = sim_mkqi_mxfp4_i4(blk_h0.q[2 * ib + 0], hi, t0, t1, t2, t3);
++                            const uint32_t a_h0_1 = sim_mkqi_mxfp4_i4(blk_h0.q[2 * ib + 1], hi, t0, t1, t2, t3);
++                            const uint32_t a_h1_0 = sim_mkqi_mxfp4_i4(blk_h1.q[2 * ib + 0], hi, t0, t1, t2, t3);
++                            const uint32_t a_h1_1 = sim_mkqi_mxfp4_i4(blk_h1.q[2 * ib + 1], hi, t0, t1, t2, t3);
++                            for (int b = 0; b < 4; ++b) {
++                                w32[16 * k2 + 0 + b]  = static_cast<int8_t>((a_h0_0 >> (8 * b)) & 0xFFu);
++                                w32[16 * k2 + 4 + b]  = static_cast<int8_t>((a_h0_1 >> (8 * b)) & 0xFFu);
++                                w32[16 * k2 + 8 + b]  = static_cast<int8_t>((a_h1_0 >> (8 * b)) & 0xFFu);
++                                w32[16 * k2 + 12 + b] = static_cast<int8_t>((a_h1_1 >> (8 * b)) & 0xFFu);
++                            }
++                        }
++
++                        // Verify bit-for-bit dequantized weight equivalence for all 32 elements.
++                        for (int j = 0; j < 32; ++j) {
++                            const float dev_w = static_cast<float>(w32[j]) * ws_h0;
++                            const float ref_v = ref_w[static_cast<size_t>(blk_idx * 32 + j)];
++                            if (float_to_bits(dev_w) != float_to_bits(ref_v)) {
++                                std::fprintf(stderr, "FAIL unpack z=%d r=%d blk=%d j=%d: ref=0x%08x dev=0x%08x\n",
++                                    z, r, blk_idx, j, float_to_bits(ref_v), float_to_bits(dev_w));
++                                return false;
++                            }
++                        }
++
++                        // Simulate two v_wmma_i32_16x16x16_iu8 accumulations (k2=0 then k2=1) into int32 iacc.
++                        int32_t dev_iacc = 0;
++                        for (int j = 0; j < 16; ++j) {
++                            dev_iacc += static_cast<int32_t>(w32[j]) *
++                                        static_cast<int32_t>(yq[static_cast<size_t>(blk_idx * 32 + j)]);
++                        }
++                        for (int j = 16; j < 32; ++j) {
++                            dev_iacc += static_cast<int32_t>(w32[j]) *
++                                        static_cast<int32_t>(yq[static_cast<size_t>(blk_idx * 32 + j)]);
++                        }
++                        dev_dot += (static_cast<float>(dev_iacc) * ws_h0) * yd[static_cast<size_t>(blk_idx)];
++
++                        // Canonical reference D4 Q8_1 dot product.
++                        const uint8_t * blk_ptr = row_ptr + static_cast<size_t>(blk_idx) * BLOCK_MXFP4_BYTES;
++                        const float ref_ws = ref_e8m0_to_fp32_half(blk_ptr[0]);
++                        int32_t ref_iacc = 0;
++                        for (int j = 0; j < 16; ++j) {
++                            const uint8_t q = blk_ptr[1 + j];
++                            ref_iacc += static_cast<int32_t>(KVALUES_MXFP4[q & 0x0Fu]) *
++                                        static_cast<int32_t>(yq[static_cast<size_t>(blk_idx * 32 + j)]);
++                            ref_iacc += static_cast<int32_t>(KVALUES_MXFP4[q >> 4]) *
++                                        static_cast<int32_t>(yq[static_cast<size_t>(blk_idx * 32 + 16 + j)]);
++                        }
++                        ref_dot += (static_cast<float>(ref_iacc) * ref_ws) * yd[static_cast<size_t>(blk_idx)];
++                    }
++                }
++
++                if (float_to_bits(dev_dot) != float_to_bits(ref_dot)) {
++                    std::fprintf(stderr, "FAIL dot off=%zu z=%d r=%d: ref=%.9g (0x%08x) dev=%.9g (0x%08x)\n",
++                        base_off, z, r, ref_dot, float_to_bits(ref_dot), dev_dot, float_to_bits(dev_dot));
++                    return false;
++                }
++            }
++        }
++    }
++    return true;
++}
++
++static bool test_alignment_predicates() {
++    // Odd base address (1-byte aligned) + K=128 (nb1=68) + odd M=131 (nb2=8908): must be accepted.
++    if (!sim_mxfp4_weight_aligned(0x1001u, 68u, 131u * 68u)) {
++        std::fprintf(stderr, "FAIL alignment: valid 1-byte aligned odd-M tensor rejected\n");
++        return false;
++    }
++    // Odd nb1/nb2 that are exact multiples of 17 (e.g. odd block padding): must be accepted.
++    if (!sim_mxfp4_weight_aligned(0x1003u, 5u * 17u, 3u * 5u * 17u)) {
++        std::fprintf(stderr, "FAIL alignment: valid odd-multiple-of-17 stride rejected\n");
++        return false;
++    }
++    // Non-multiple of 17 in nb1 or nb2: must be rejected.
++    if (sim_mxfp4_weight_aligned(0x1000u, 70u, 131u * 68u)) {
++        std::fprintf(stderr, "FAIL alignment: non-multiple-of-17 nb1 accepted\n");
++        return false;
++    }
++    if (sim_mxfp4_weight_aligned(0x1000u, 68u, 131u * 68u + 1u)) {
++        std::fprintf(stderr, "FAIL alignment: non-multiple-of-17 nb2 accepted\n");
++        return false;
++    }
++    return true;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    bool falsify = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify") == 0) {
++            falsify = true;
++        }
++    }
++
++    uint32_t kv[4] = {};
++    std::memcpy(kv, KVALUES_MXFP4, sizeof(kv));
++
++    if (!test_all_nibbles(kv[0], kv[1], kv[2], kv[3], falsify)) {
++        return 1;
++    }
++    if (!test_e8m0_exponents()) {
++        return 1;
++    }
++    if (!test_unaligned_unpack_and_dot(kv[0], kv[1], kv[2], kv[3])) {
++        return 1;
++    }
++    if (!test_alignment_predicates()) {
++        return 1;
++    }
++
++    std::printf("test-moe-kq-i8-mxfp4: PASS\n");
++    return 0;
++}
+-- 
+2.55.0.windows.5
+
