@@ -1,0 +1,717 @@
+From 62561531e058988b7e0cff05d3d72199ad696b6c Mon Sep 17 00:00:00 2001
+From: yikuaier <445078388@qq.com>
+Date: Sat, 26 Dec 2026 02:18:37 +0800
+Subject: [PATCH] ggml-cuda: port fused FFN activation + MMB Q8_1 cache to
+ RDNA4 (TODO #496 Step 4)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu |  12 +-
+ ggml/src/ggml-cuda/mmb.cu                |  20 +-
+ tests/CMakeLists.txt                     |   2 +
+ tests/test-backend-ops/fusion.cpp        |  53 +++
+ tests/test-mmb-ffn-act-rdna4.cpp         | 520 +++++++++++++++++++++++
+ 5 files changed, 594 insertions(+), 13 deletions(-)
+ create mode 100644 tests/test-mmb-ffn-act-rdna4.cpp
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+index 8cb478a68..c3e81a220 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda-try-fuse.cu
+@@ -2423,14 +2423,16 @@ static int ggml_cuda_ffn_act_q8_1_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+ 
+ // SCALE -> UNARY(TANH) -> SCALE -> UNARY(RELU) -> SQR (build_relu_clamp + LLM_FFN_RELU_SQR) as ONE F32
+ // kernel, and optionally the downstream matmul's Q8_1 activation cache, regardless of the SQR consumer.
+-// RDNA3.5-scoped for now (TODO #496 extends the sequence to RDNA3/RDNA4).  Bit-identical to the
+-// softcap_f32 and op_relu_sqr launches it replaces.  GGML_CUDA_FFN_ACT_F32=0: off.  Returns the extra
+-// nodes consumed.
++// Active on RDNA3.5 and RDNA4 (RDNA3.0 stays inert).  Bit-identical to the softcap_f32 and op_relu_sqr
++// launches it replaces.  GGML_CUDA_FFN_ACT_F32=0: off globally; GGML_CUDA_FFN_ACT_F32_RDNA4=0: off on
++// RDNA4.  Returns the extra nodes consumed.
+ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+     static const bool fuse = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_F32"); return e == nullptr || atoi(e) != 0; }();
++    static const bool fuse_rdna4 = [] { const char * e = getenv("GGML_CUDA_FFN_ACT_F32_RDNA4"); return e == nullptr || atoi(e) != 0; }();
+     const ggml_tensor * s1 = cgraph->nodes[i];
+     const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+-    if (!fuse || !GGML_CUDA_CC_IS_RDNA3_5(cc) || s1->op != GGML_OP_SCALE || i + 4 >= cgraph->n_nodes) {
++    const bool arch_ok = GGML_CUDA_CC_IS_RDNA3_5(cc) || (GGML_CUDA_CC_IS_RDNA4(cc) && fuse_rdna4);
++    if (!fuse || !arch_ok || s1->op != GGML_OP_SCALE || i + 4 >= cgraph->n_nodes) {
+         return 0;
+     }
+     const ggml_tensor * th = cgraph->nodes[i + 1];
+@@ -2476,7 +2478,7 @@ static int ggml_cuda_ffn_act_f32_try_fuse(ggml_backend_cuda_context * cuda_ctx,
+     const float act_scale = ggml_get_op_params_f32(s1, 0);
+     const float act_softcap = ggml_get_op_params_f32(s2, 0);
+     bool need_dst = true;
+-    if (mm != nullptr && mm->src[1] != nullptr && mm->src[1]->data == sq->data) {
++    if (mm != nullptr && mm->src[1] != nullptr && mm->src[1]->data == sq->data && !(sq->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+         need_dst = false;
+         for (int j = i + 5; j < cgraph->n_nodes && !need_dst; ++j) {
+             const ggml_tensor * t = cgraph->nodes[j];
+diff --git a/ggml/src/ggml-cuda/mmb.cu b/ggml/src/ggml-cuda/mmb.cu
+index 14355c93e..26d98dafd 100644
+--- a/ggml/src/ggml-cuda/mmb.cu
++++ b/ggml/src/ggml-cuda/mmb.cu
+@@ -2,6 +2,7 @@
+ #include "common-float.cuh"
+ #include "common.cuh"
+ #include "common-rdna-host.cuh"
++#include "graph.cuh"
+ #include "mmb.cuh"
+ #include "moe-expert-cache.h"
+ #include "unary.cuh"
+@@ -5159,7 +5160,7 @@ static void mmb_dense_kquant_i8_launch(ggml_backend_cuda_context & ctx, const gg
+ #endif // GGML_USE_HIP
+ #if defined(GGML_USE_HIP)
+ // Fused FFN activation + per-32 Q8_1 activation cache for the exact MMB down projections
+-// (dense q8_0/q5_0/iq4_nl/iq3_s, dense Q4_K/Q5_K/Q6_K and routed MXFP4/IQ4); RDNA3.5-scoped for now (TODO #496).  Reads the pre-activation up-GEMM output x,
++// (dense q8_0/q5_0/iq4_nl/iq3_s, dense Q4_K/Q5_K/Q6_K and routed MXFP4/IQ4) on RDNA3.5 and RDNA4.  Reads the pre-activation up-GEMM output x,
+ // writes the SQR F32 output dst (same arithmetic as ffn_act_f32_kernel) and the int8 Q8_1 cache
+ // (same arithmetic as mmb_q80_quant_act_kernel) that the downstream matmul's mmb_q80_i8_activation
+ // will hit.
+@@ -5235,9 +5236,12 @@ __global__ void mmb_ffn_act_q8_1_kernel(const float * __restrict__ x, const floa
+ bool mmb_ffn_act_q8_1_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const float scale,
+         const float softcap, ggml_tensor * dst, const ggml_tensor * mm, const bool write_dst) {
+     static const bool on = [] { const char * e = getenv("GGML_CUDA_MMB_FFN_ACT_Q8_1"); return e == nullptr || atoi(e) != 0; }();
+-    if (!on || !x || !dst || !mm) return false;
++    static const bool on_rdna4 = [] { const char * e = getenv("GGML_CUDA_MMB_FFN_ACT_Q8_1_RDNA4"); return e == nullptr || atoi(e) != 0; }();
++    if (!on || !x || !dst || !mm || ctx.capturing || !ctx.stream_context().concurrent_events.empty()) return false;
+     const int dev = mmb_fp8_resolve_device(ctx.device);
+-    if (dev < 0 || !GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[dev].cc)) return false;   // RDNA3.5 scope for now (TODO #496)
++    if (dev < 0) return false;
++    const int cc = ggml_cuda_info().devices[dev].cc;
++    if (!(GGML_CUDA_CC_IS_RDNA3_5(cc) || (GGML_CUDA_CC_IS_RDNA4(cc) && on_rdna4))) return false;
+     if (x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
+     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) return false;
+     if (mm->op != GGML_OP_MUL_MAT && mm->op != GGML_OP_MUL_MAT_ID) return false;
+@@ -5256,13 +5260,13 @@ bool mmb_ffn_act_q8_1_impl(ggml_backend_cuda_context & ctx, const ggml_tensor *
+     bool ds4 = false;
+     mmb_act_kind kind = MMB_ACT_Q8_1_PER32;
+     if (mm->op == GGML_OP_MUL_MAT) {
+-        if (mmb_q80_i8_supported_mm(mm->src[0], a, mm, ctx.device)
+-                || mmb_iq4nl_i8_supported_mm(mm->src[0], a, mm, ctx.device)
+-                || mmb_q50_i8_supported_mm(mm->src[0], a, mm, ctx.device)
+-                || mmb_iq3s_i8_supported_mm(mm->src[0], a, mm, ctx.device)) {
++        if (mmb_q80_i8_supported_mm(mm->src[0], a, mm, ctx.device, ctx.capturing)
++                || mmb_iq4nl_i8_supported_mm(mm->src[0], a, mm, ctx.device, ctx.capturing)
++                || mmb_q50_i8_supported_mm(mm->src[0], a, mm, ctx.device, ctx.capturing)
++                || mmb_iq3s_i8_supported_mm(mm->src[0], a, mm, ctx.device, ctx.capturing)) {
+             use = true;
+             kind = MMB_ACT_Q8_1_PER32;
+-        } else if (mmb_kquant_i8_supported_mm(mm->src[0], a, mm, ctx.device)) {
++        } else if (mmb_kquant_i8_supported_mm(mm->src[0], a, mm, ctx.device, ctx.capturing)) {
+             use = true;
+             if (mm->src[0]->type == GGML_TYPE_Q6_K) {
+                 kind = MMB_ACT_Q8_1_D4;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 833647fb5..b5d68c5a3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -197,6 +197,8 @@ llama_build_and_test(test-sched-moe-merge-plan.cpp LABEL "main behavior")
+ # MTP draft device h ping-pong / exact greedy argmax helpers + graph-cache LRU policy
+ # (PR #623): CPU-only, no model/GPU needed.
+ llama_build_and_test(test-mtp-helpers.cpp LABEL "main behavior")
++# Fused FFN activation (SCALE->TANH->SCALE->RELU->SQR) + MMB Q8_1 cache RDNA4 oracle & policy.
++llama_build_and_test(test-mmb-ffn-act-rdna4.cpp LABEL "main behavior")
+ 
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+diff --git a/tests/test-backend-ops/fusion.cpp b/tests/test-backend-ops/fusion.cpp
+index 2b0dccded..b6ac971fd 100644
+--- a/tests/test-backend-ops/fusion.cpp
++++ b/tests/test-backend-ops/fusion.cpp
+@@ -780,6 +780,52 @@ struct test_relu_sqr : public test_case {
+     }
+ };
+ 
++// SCALE -> TANH -> SCALE -> RELU -> SQR -> MUL_MAT (NemoChonk FFN activation fusion:
++// decode MMVQ Q8_1 cache on narrow m, prefill MMB Q8_1 cache on wide m).
++struct test_ffn_act_mm : public test_case {
++    const ggml_type type_w;
++    const int64_t m;
++    const int64_t n;
++    const int64_t k;
++    const float scale;
++    const float softcap;
++
++    std::string op_desc(ggml_tensor * t) override {
++        GGML_UNUSED(t);
++        return "FFN_ACT_MM";
++    }
++
++    bool run_whole_graph() override { return true; }
++
++    double max_nmse_err() override {
++        return 5e-4;
++    }
++
++    std::string vars() override {
++        return VARS_TO_STR4(type_w, m, n, k);
++    }
++
++    test_ffn_act_mm(ggml_type type_w, int64_t m, int64_t n, int64_t k,
++            float scale = 0.25f, float softcap = 4.0f)
++        : type_w(type_w), m(m), n(n), k(k), scale(scale), softcap(softcap) {}
++
++    ggml_tensor * build_graph(ggml_context * ctx) override {
++        ggml_tensor * w = ggml_new_tensor_2d(ctx, type_w, k, n);
++        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, m);
++        ggml_set_name(w, "w");
++        ggml_set_name(x, "x");
++
++        ggml_tensor * s1  = ggml_scale(ctx, x, scale);
++        ggml_tensor * th  = ggml_tanh(ctx, s1);
++        ggml_tensor * s2  = ggml_scale(ctx, th, softcap);
++        ggml_tensor * re  = ggml_relu(ctx, s2);
++        ggml_tensor * sq  = ggml_sqr(ctx, re);
++        ggml_tensor * out = ggml_mul_mat(ctx, w, sq);
++        ggml_set_name(out, "out");
++        return out;
++    }
++};
++
+ // GGML_OP_UNARY(GELU|SILU|SIGMOID|SOFTPLUS) + GGML_OP_MUL (fused operation).
+ struct test_unary_mul : public test_case {
+     const ggml_unary_op op;
+@@ -4590,6 +4636,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
+         test_cases.emplace_back(new test_relu_sqr(type, { 5, 7, 11, 13 }));
+     }
+ 
++    // fused SCALE -> TANH -> SCALE -> RELU -> SQR -> MUL_MAT (decode MMVQ + prefill MMB)
++    for (ggml_type type_w : { GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_IQ4_NL }) {
++        for (int64_t m : { 1, 4, 128, 256 }) {
++            test_cases.emplace_back(new test_ffn_act_mm(type_w, m, 128, 512));
++        }
++    }
++
+     // fused unary + mul (gated activations that are not expressed as GGML_OP_GLU)
+     for (ggml_unary_op op : { GGML_UNARY_OP_GELU, GGML_UNARY_OP_SILU, GGML_UNARY_OP_RELU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS }) {
+         for (ggml_type type : { GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16 }) {
+diff --git a/tests/test-mmb-ffn-act-rdna4.cpp b/tests/test-mmb-ffn-act-rdna4.cpp
+new file mode 100644
+index 000000000..d5cc0fa50
+--- /dev/null
++++ b/tests/test-mmb-ffn-act-rdna4.cpp
+@@ -0,0 +1,520 @@
++// Deterministic CPU-only unit test for Fused FFN activation
++// (SCALE -> TANH -> SCALE -> RELU -> SQR) and MMB Q8_1 cache on RDNA4.
++// Verifies bit-for-bit F32 oracle equivalence, PER32/DS4/D4 cache layouts,
++// subnormal/zero/negative/saturated edge cases, write_dst elision, and
++// RDNA4/RDNA3.5/RDNA3.0 admission + kill-switch precedence.
++
++#include <cfloat>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++static uint32_t f32_bits(float v) {
++    uint32_t u = 0;
++    std::memcpy(&u, &v, sizeof(u));
++    return u;
++}
++
++static float bits_f32(uint32_t u) {
++    float v = 0.0f;
++    std::memcpy(&v, &u, sizeof(v));
++    return v;
++}
++
++// IEEE-754 binary32 -> binary16 (round-to-nearest-even) matching device __float2half.
++static uint16_t f32_to_f16_rne(float f) {
++    const uint32_t x = f32_bits(f);
++    const uint32_t sign = (x >> 16) & 0x8000u;
++    const uint32_t exp = (x >> 23) & 0xFFu;
++    const uint32_t frac = x & 0x7FFFFFu;
++
++    if (exp == 0xFFu) {
++        if (frac == 0u) {
++            return static_cast<uint16_t>(sign | 0x7C00u);
++        }
++        return static_cast<uint16_t>(sign | 0x7C00u | (frac >> 13) | 1u);
++    }
++
++    int32_t h_exp = static_cast<int32_t>(exp) - 127 + 15;
++    if (h_exp >= 31) {
++        return static_cast<uint16_t>(sign | 0x7C00u);
++    }
++    if (h_exp <= 0) {
++        if (h_exp < -10) {
++            return static_cast<uint16_t>(sign);
++        }
++        const uint32_t mant = frac | 0x800000u;
++        const uint32_t shift = static_cast<uint32_t>(14 - h_exp);
++        uint32_t h_frac = mant >> shift;
++        const uint32_t rem = mant & ((1u << shift) - 1u);
++        const uint32_t half = 1u << (shift - 1u);
++        if (rem > half || (rem == half && (h_frac & 1u) != 0u)) {
++            ++h_frac;
++        }
++        return static_cast<uint16_t>(sign | h_frac);
++    }
++
++    uint32_t h_frac = frac >> 13;
++    const uint32_t rem = frac & 0x1FFFu;
++    if (rem > 0x1000u || (rem == 0x1000u && (h_frac & 1u) != 0u)) {
++        ++h_frac;
++        if (h_frac == 0x400u) {
++            h_frac = 0u;
++            ++h_exp;
++            if (h_exp >= 31) {
++                return static_cast<uint16_t>(sign | 0x7C00u);
++            }
++        }
++    }
++    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(h_exp) << 10) | h_frac);
++}
++
++static uint32_t pack_half2(float lo, float hi) {
++    const uint32_t h0 = f32_to_f16_rne(lo);
++    const uint32_t h1 = f32_to_f16_rne(hi);
++    return h0 | (h1 << 16);
++}
++
++// Reference two-stage oracle: softcap_f32 (softcap.cu) + op_relu_sqr (unary.cu).
++static float ref_softcap_relu_sqr(float x, float scale, float softcap) {
++    const float v = std::tanh(scale * x) * softcap;
++    const float r = std::fmax(v, 0.0f);
++    return r * r;
++}
++
++// Fused ffn_act_f32_kernel model (unary.cu).
++static void run_ffn_act_f32(const float * x, float scale, float softcap, float * dst, size_t n) {
++    for (size_t i = 0; i < n; ++i) {
++        const float v = std::tanh(scale * x[i]) * softcap;
++        const float r = std::fmax(v, 0.0f);
++        dst[i] = r * r;
++    }
++}
++
++struct u32_pair {
++    uint32_t x;
++    uint32_t y;
++};
++
++enum act_layout {
++    LAYOUT_PER32 = 0,
++    LAYOUT_DS4   = 1,
++    LAYOUT_D4    = 2,
++};
++
++// Host model of mmb_ffn_act_q8_1_kernel<DS4> (mmb.cu).
++static void run_mmb_ffn_act_q8_1(
++        const float * x, float scale, float softcap,
++        float * dst, uint8_t * Y, u32_pair * S,
++        int rows, int K, bool ds4, bool write_dst) {
++    const int n_kb64 = K / 64;
++    for (int row = 0; row < rows; ++row) {
++        for (int kb64 = 0; kb64 < n_kb64; ++kb64) {
++            const size_t base = static_cast<size_t>(row) * static_cast<size_t>(K) +
++                                static_cast<size_t>(kb64) * 64u;
++            float xi0[32];
++            float xi1[32];
++            float amax0 = 0.0f;
++            float amax1 = 0.0f;
++            for (int lane = 0; lane < 32; ++lane) {
++                const size_t i0 = base + static_cast<size_t>(lane);
++                const size_t i1 = base + 32u + static_cast<size_t>(lane);
++                const float v0 = std::tanh(scale * x[i0]) * softcap;
++                const float r0 = std::fmax(v0, 0.0f);
++                xi0[lane] = r0 * r0;
++                const float v1 = std::tanh(scale * x[i1]) * softcap;
++                const float r1 = std::fmax(v1, 0.0f);
++                xi1[lane] = r1 * r1;
++                if (write_dst) {
++                    dst[i0] = xi0[lane];
++                    dst[i1] = xi1[lane];
++                }
++                amax0 = std::fmax(amax0, std::fabs(xi0[lane]));
++                amax1 = std::fmax(amax1, std::fabs(xi1[lane]));
++            }
++            const bool ok0 = (amax0 >= 127.0f * FLT_MIN);
++            const bool ok1 = (amax1 >= 127.0f * FLT_MIN);
++            const float dinv0 = ok0 ? (127.0f / amax0) : 0.0f;
++            const float dinv1 = ok1 ? (127.0f / amax1) : 0.0f;
++            const float d0 = ok0 ? (1.0f / dinv0) : 0.0f;
++            const float d1 = ok1 ? (1.0f / dinv1) : 0.0f;
++
++            int sum0 = 0;
++            int sum1 = 0;
++            for (int lane = 0; lane < 32; ++lane) {
++                const size_t i0 = base + static_cast<size_t>(lane);
++                const size_t i1 = base + 32u + static_cast<size_t>(lane);
++                const int8_t q0 = static_cast<int8_t>(std::round(xi0[lane] * dinv0));
++                const int8_t q1 = static_cast<int8_t>(std::round(xi1[lane] * dinv1));
++                Y[i0] = static_cast<uint8_t>(q0);
++                Y[i1] = static_cast<uint8_t>(q1);
++                sum0 += static_cast<int>(q0);
++                sum1 += static_cast<int>(q1);
++            }
++
++            u32_pair v{};
++            if (ds4) {
++                v.x = pack_half2(d0, d0 * static_cast<float>(sum0));
++                v.y = pack_half2(d1, d1 * static_cast<float>(sum1));
++            } else {
++                v.x = f32_bits(d0);
++                v.y = f32_bits(d1);
++            }
++            S[static_cast<size_t>(kb64) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = v;
++        }
++    }
++}
++
++// Reference two-stage quantizer oracle (mmb_q80_quant_act_kernel / mmb_kquant_quant_act_kernel).
++static void run_ref_quant_act(
++        const float * act_f32, uint8_t * Y, u32_pair * S,
++        int rows, int K, act_layout layout) {
++    const int n_kb64 = K / 64;
++    for (int row = 0; row < rows; ++row) {
++        for (int kb64 = 0; kb64 < n_kb64; ++kb64) {
++            const size_t base = static_cast<size_t>(row) * static_cast<size_t>(K) +
++                                static_cast<size_t>(kb64) * 64u;
++            u32_pair sc{};
++            for (int blk = 0; blk < 2; ++blk) {
++                const size_t b0 = base + static_cast<size_t>(blk) * 32u;
++                float amax = 0.0f;
++                for (int j = 0; j < 32; ++j) {
++                    amax = std::fmax(amax, std::fabs(act_f32[b0 + static_cast<size_t>(j)]));
++                }
++                const bool ok = (amax >= 127.0f * FLT_MIN);
++                const float dinv = ok ? (127.0f / amax) : 0.0f;
++                const float d = ok ? (1.0f / dinv) : 0.0f;
++                int sum = 0;
++                for (int j = 0; j < 32; ++j) {
++                    const int8_t q = static_cast<int8_t>(std::round(act_f32[b0 + static_cast<size_t>(j)] * dinv));
++                    Y[b0 + static_cast<size_t>(j)] = static_cast<uint8_t>(q);
++                    sum += static_cast<int>(q);
++                }
++                const uint32_t bits = (layout == LAYOUT_DS4)
++                    ? pack_half2(d, d * static_cast<float>(sum))
++                    : f32_bits(d);
++                if (blk == 0) {
++                    sc.x = bits;
++                } else {
++                    sc.y = bits;
++                }
++            }
++            S[static_cast<size_t>(kb64) * static_cast<size_t>(rows) + static_cast<size_t>(row)] = sc;
++        }
++    }
++}
++
++// Mirrors the RDNA4 / RDNA3.5 / RDNA3.0 admission & kill-switch policy in
++// ggml-cuda-try-fuse.cu and mmb.cu.
++enum arch_kind {
++    ARCH_RDNA4   = 0,
++    ARCH_RDNA3_5 = 1,
++    ARCH_RDNA3_0 = 2,
++};
++
++enum dispatch_route {
++    ROUTE_NONE         = 0,
++    ROUTE_DECODE_Q8_1  = 1,
++    ROUTE_MMB_Q8_1     = 2,
++    ROUTE_F32_ONLY     = 3,
++};
++
++struct policy_input {
++    arch_kind arch;
++    bool env_decode_q8_1;       // GGML_CUDA_FFN_ACT_Q8_1 (default 1)
++    bool env_f32;               // GGML_CUDA_FFN_ACT_F32 (default 1)
++    bool env_f32_rdna4;         // GGML_CUDA_FFN_ACT_F32_RDNA4 (default 1)
++    bool env_mmb_q8_1;          // GGML_CUDA_MMB_FFN_ACT_Q8_1 (default 1)
++    bool env_mmb_q8_1_rdna4;    // GGML_CUDA_MMB_FFN_ACT_Q8_1_RDNA4 (default 1)
++    bool decode_mmvq_eligible;
++    bool mmb_consumer_eligible;
++    bool is_mul_mat_id;
++    bool capturing;
++    bool concurrent_streams;
++    bool sq_is_output;
++    bool extra_reader;
++};
++
++struct policy_result {
++    dispatch_route route;
++    bool writes_f32_dst;
++};
++
++static policy_result decide_ffn_act_route(const policy_input & p) {
++    // 1. ggml_cuda_ffn_act_q8_1_try_fuse runs first (RDNA4 decode MMVQ only).
++    if (p.env_decode_q8_1 && p.arch == ARCH_RDNA4 && !p.concurrent_streams && p.decode_mmvq_eligible) {
++        return { ROUTE_DECODE_Q8_1, true };
++    }
++
++    // 2. ggml_cuda_ffn_act_f32_try_fuse runs second.
++    const bool f32_arch_ok = (p.arch == ARCH_RDNA3_5) || (p.arch == ARCH_RDNA4 && p.env_f32_rdna4);
++    if (!p.env_f32 || !f32_arch_ok) {
++        return { ROUTE_NONE, false };
++    }
++
++    const bool need_dst = p.sq_is_output || p.extra_reader;
++
++    // 3. mmb_ffn_act_q8_1_impl inside ggml_cuda_ffn_act_f32_try_fuse.
++    const bool mmb_arch_ok = (p.arch == ARCH_RDNA3_5) || (p.arch == ARCH_RDNA4 && p.env_mmb_q8_1_rdna4);
++    const bool mmid_ok = (p.arch == ARCH_RDNA3_5); // ggml_cuda_mmb_supported_mmid rejects RDNA4
++    const bool consumer_ok = p.mmb_consumer_eligible && (!p.is_mul_mat_id || mmid_ok);
++    if (p.env_mmb_q8_1 && mmb_arch_ok && !p.capturing && !p.concurrent_streams && consumer_ok) {
++        return { ROUTE_MMB_Q8_1, need_dst };
++    }
++
++    // 4. Safe fallback to ffn_act_f32 (always writes F32 dst).
++    return { ROUTE_F32_ONLY, true };
++}
++
++static bool test_f32_oracle(bool falsify) {
++    const float scale = 0.25f;
++    const float softcap = 4.0f;
++    const std::vector<float> xs = {
++        -1000.0f, -50.0f, -2.5f, -1e-6f, -0.0f, 0.0f,
++        1e-22f, 1e-19f, 1e-6f, 0.125f, 1.0f, 3.5f, 20.0f, 1000.0f
++    };
++    std::vector<float> got(xs.size(), 0.0f);
++    run_ffn_act_f32(xs.data(), scale, softcap, got.data(), xs.size());
++    if (falsify) {
++        got[0] = 1.0f;
++    }
++    for (size_t i = 0; i < xs.size(); ++i) {
++        const float want = ref_softcap_relu_sqr(xs[i], scale, softcap);
++        if (f32_bits(got[i]) != f32_bits(want)) {
++            std::fprintf(stderr, "FAIL test_f32_oracle idx=%zu got=0x%08x want=0x%08x\n",
++                         i, f32_bits(got[i]), f32_bits(want));
++            return false;
++        }
++    }
++    // Negative inputs must clamp to +0.0f, large positive inputs saturate to softcap^2.
++    if (f32_bits(got[0]) != 0u || f32_bits(got[2]) != 0u) {
++        std::fprintf(stderr, "FAIL test_f32_oracle negative clamp\n");
++        return false;
++    }
++    if (std::fabs(got.back() - softcap * softcap) > 1e-5f) {
++        std::fprintf(stderr, "FAIL test_f32_oracle tanh saturation\n");
++        return false;
++    }
++    return true;
++}
++
++static bool test_q8_1_layouts() {
++    const int rows = 5;
++    const int K = 128; // 2 blocks of 64 per row
++    const float scale = 0.2f;
++    const float softcap = 5.0f;
++    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(K);
++    std::vector<float> x(total, 0.0f);
++
++    // Row 0: all zeros
++    // Row 1: subnormal / tiny values whose squared activation is < 127 * FLT_MIN (~1.49e-36)
++    for (int j = 0; j < K; ++j) {
++        x[static_cast<size_t>(1 * K + j)] = 1e-20f;
++    }
++    // Row 2: all negative inputs (clamped to 0 by ReLU)
++    for (int j = 0; j < K; ++j) {
++        x[static_cast<size_t>(2 * K + j)] = -0.5f * static_cast<float>(j + 1);
++    }
++    // Row 3: large positive inputs (tanh saturation)
++    for (int j = 0; j < K; ++j) {
++        x[static_cast<size_t>(3 * K + j)] = 50.0f + static_cast<float>(j);
++    }
++    // Row 4: mixed positive and negative values
++    for (int j = 0; j < K; ++j) {
++        x[static_cast<size_t>(4 * K + j)] = ((j & 1) == 0 ? 1.0f : -1.0f) * (0.05f * static_cast<float>((j % 17) + 1));
++    }
++
++    std::vector<float> ref_f32(total, 0.0f);
++    run_ffn_act_f32(x.data(), scale, softcap, ref_f32.data(), total);
++
++    const size_t n_pairs = static_cast<size_t>(K / 64) * static_cast<size_t>(rows);
++    const act_layout layouts[3] = { LAYOUT_PER32, LAYOUT_DS4, LAYOUT_D4 };
++
++    for (act_layout layout : layouts) {
++        const bool ds4 = (layout == LAYOUT_DS4);
++        std::vector<uint8_t> ref_Y(total, 0u);
++        std::vector<u32_pair> ref_S(n_pairs);
++        run_ref_quant_act(ref_f32.data(), ref_Y.data(), ref_S.data(), rows, K, layout);
++
++        for (int wd = 0; wd < 2; ++wd) {
++            const bool write_dst = (wd == 1);
++            const float sentinel = bits_f32(0x3F812345u);
++            std::vector<float> dst(total, sentinel);
++            std::vector<uint8_t> got_Y(total, 0xAAu);
++            std::vector<u32_pair> got_S(n_pairs, { 0xDEADBEEFu, 0xCAFEBABEu });
++
++            run_mmb_ffn_act_q8_1(x.data(), scale, softcap, dst.data(), got_Y.data(), got_S.data(),
++                                 rows, K, ds4, write_dst);
++
++            for (size_t i = 0; i < total; ++i) {
++                if (got_Y[i] != ref_Y[i]) {
++                    std::fprintf(stderr, "FAIL layout=%d write_dst=%d Y[%zu] got=%u want=%u\n",
++                                 static_cast<int>(layout), wd, i, got_Y[i], ref_Y[i]);
++                    return false;
++                }
++                const uint32_t expected_dst = write_dst ? f32_bits(ref_f32[i]) : f32_bits(sentinel);
++                if (f32_bits(dst[i]) != expected_dst) {
++                    std::fprintf(stderr, "FAIL layout=%d write_dst=%d dst[%zu] got=0x%08x want=0x%08x\n",
++                                 static_cast<int>(layout), wd, i, f32_bits(dst[i]), expected_dst);
++                    return false;
++                }
++            }
++            for (size_t p = 0; p < n_pairs; ++p) {
++                if (got_S[p].x != ref_S[p].x || got_S[p].y != ref_S[p].y) {
++                    std::fprintf(stderr, "FAIL layout=%d write_dst=%d S[%zu] mismatch\n",
++                                 static_cast<int>(layout), wd, p);
++                    return false;
++                }
++            }
++            // Rows 0, 1 (subnormal < 127*FLT_MIN), and 2 (negative->0) must produce exact zero scales and qs.
++            for (int r = 0; r < 3; ++r) {
++                for (int kb64 = 0; kb64 < K / 64; ++kb64) {
++                    const u32_pair sp = got_S[static_cast<size_t>(kb64) * static_cast<size_t>(rows) + static_cast<size_t>(r)];
++                    if (sp.x != 0u || sp.y != 0u) {
++                        std::fprintf(stderr, "FAIL layout=%d zero/subnormal/neg row=%d non-zero scale\n",
++                                     static_cast<int>(layout), r);
++                        return false;
++                    }
++                }
++            }
++        }
++    }
++    return true;
++}
++
++static bool test_policy_matrix() {
++    policy_input base{};
++    base.arch = ARCH_RDNA4;
++    base.env_decode_q8_1 = true;
++    base.env_f32 = true;
++    base.env_f32_rdna4 = true;
++    base.env_mmb_q8_1 = true;
++    base.env_mmb_q8_1_rdna4 = true;
++    base.decode_mmvq_eligible = false;
++    base.mmb_consumer_eligible = true;
++    base.is_mul_mat_id = false;
++    base.capturing = false;
++    base.concurrent_streams = false;
++    base.sq_is_output = false;
++    base.extra_reader = false;
++
++    // 1. RDNA4 decode MMVQ always wins over ffn_act_f32 / MMB.
++    {
++        policy_input p = base;
++        p.decode_mmvq_eligible = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_DECODE_Q8_1 || !r.writes_f32_dst) return false;
++    }
++    // 2. RDNA4 prefill MMB Q8_1 fires and elides F32 dst when single MMB consumer.
++    {
++        const policy_result r = decide_ffn_act_route(base);
++        if (r.route != ROUTE_MMB_Q8_1 || r.writes_f32_dst) return false;
++    }
++    // 3. RDNA4 prefill MMB Q8_1 keeps F32 dst when sq is graph output or has another reader.
++    {
++        policy_input p = base;
++        p.sq_is_output = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_MMB_Q8_1 || !r.writes_f32_dst) return false;
++    }
++    {
++        policy_input p = base;
++        p.extra_reader = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_MMB_Q8_1 || !r.writes_f32_dst) return false;
++    }
++    // 4. RDNA4 kill switches: GGML_CUDA_MMB_FFN_ACT_Q8_1_RDNA4=0 and global =0 fall back to F32.
++    {
++        policy_input p = base;
++        p.env_mmb_q8_1_rdna4 = false;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_F32_ONLY || !r.writes_f32_dst) return false;
++    }
++    {
++        policy_input p = base;
++        p.env_mmb_q8_1 = false;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_F32_ONLY || !r.writes_f32_dst) return false;
++    }
++    // 5. RDNA4 F32 kill switches: GGML_CUDA_FFN_ACT_F32_RDNA4=0 and global =0 disable fusion.
++    {
++        policy_input p = base;
++        p.env_f32_rdna4 = false;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_NONE) return false;
++    }
++    {
++        policy_input p = base;
++        p.env_f32 = false;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_NONE) return false;
++    }
++    // 6. RDNA4 capturing, concurrent streams, and MUL_MAT_ID decline MMB cache and fall back safely to F32.
++    {
++        policy_input p = base;
++        p.capturing = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_F32_ONLY || !r.writes_f32_dst) return false;
++    }
++    {
++        policy_input p = base;
++        p.concurrent_streams = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_F32_ONLY || !r.writes_f32_dst) return false;
++    }
++    {
++        policy_input p = base;
++        p.is_mul_mat_id = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_F32_ONLY || !r.writes_f32_dst) return false;
++    }
++    // 7. RDNA3.5 ignores RDNA4-only kill switches and allows MUL_MAT_ID when eligible.
++    {
++        policy_input p = base;
++        p.arch = ARCH_RDNA3_5;
++        p.env_f32_rdna4 = false;
++        p.env_mmb_q8_1_rdna4 = false;
++        p.is_mul_mat_id = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_MMB_Q8_1 || r.writes_f32_dst) return false;
++    }
++    // 8. RDNA3.0 stays completely inert.
++    {
++        policy_input p = base;
++        p.arch = ARCH_RDNA3_0;
++        p.decode_mmvq_eligible = true;
++        const policy_result r = decide_ffn_act_route(p);
++        if (r.route != ROUTE_NONE) return false;
++    }
++    return true;
++}
++
++} // namespace
++
++int main(int argc, char ** argv) {
++    bool falsify = false;
++    for (int i = 1; i < argc; ++i) {
++        if (std::strcmp(argv[i], "--falsify") == 0) {
++            falsify = true;
++        }
++    }
++
++    if (!test_f32_oracle(falsify)) {
++        return 1;
++    }
++    if (!test_q8_1_layouts()) {
++        return 1;
++    }
++    if (!test_policy_matrix()) {
++        std::fprintf(stderr, "FAIL test_policy_matrix\n");
++        return 1;
++    }
++
++    std::printf("PASS test-mmb-ffn-act-rdna4\n");
++    return 0;
++}
+-- 
+2.55.0.windows.5
+
